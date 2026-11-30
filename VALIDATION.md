@@ -72,6 +72,23 @@ All investigation sessions were stopped after capture. Local evidence is under
 resource counters, and a screenshot. The confirmation also includes the guest
 resource check and the ANR event buffer collected immediately before stopping.
 
+## API 36 Dockerfile build verification at `7c8978a` on November 30, 2026
+
+Built `codex-android-emulator:api36` from the repository Dockerfile at
+`7c8978a`. Docker reused the cached SDK layers and copied in the committed
+entrypoint. The fresh `api36-dockerfile-7c8978a-01a22ceb` session cold-booted in
+51.0 seconds and reached the Android launcher. ADB reported
+`sys.boot_completed=1` and `ro.build.version.sdk=36`. Logcat and the ANR event
+buffer showed no System UI timeout during the 90-second check after readiness.
+The screenshot and UI hierarchy confirmed the launcher. The session was
+stopped after capture, and Docker removed its container and network.
+
+Local evidence is saved under the git-ignored
+`artifacts/api36-dockerfile-7c8978a-01a22ceb/`. `build.log` records the Dockerfile
+build, `boot.log` records the cold boot, and `logcat.txt` and `anr-events.txt`
+cover the post-boot check. `screen.png` and `ui.xml` capture the launcher, and
+`stop.log` records cleanup.
+
 ## API 35 runner verification
 
 Verified on November 3, 2026, with Linux x86_64 Docker Engine 29.9.2 and KVM.
