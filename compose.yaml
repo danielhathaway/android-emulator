@@ -1,11 +1,11 @@
 services:
   emulator:
-    image: codex-android-emulator:api35
+    image: codex-android-emulator:api36
     platform: linux/amd64
     build:
       context: .
       args:
-        ANDROID_API: "35"
+        ANDROID_API: "36"
         ACCEPT_ANDROID_LICENSES: ${ACCEPT_ANDROID_LICENSES:-no}
     init: true
     devices:

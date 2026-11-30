@@ -1,6 +1,6 @@
 # Android emulator runner
 
-An **Android 15 / API 35**, Google APIs, x86_64 emulator in Docker. A Python CLI
+An **Android 16 / API 36**, Google APIs, x86_64 emulator in Docker. A Python CLI
 lets a Codex chat install APKs, inspect and operate the UI, run instrumentation
 tests, and download screenshots and logs. No local Android SDK, Python packages,
 network API server, or MCP server is required by the client.
@@ -97,7 +97,7 @@ python3 android_runner.py --session chat-one stop
 ```
 
 The SDK command-line tools archive is pinned and SHA-256 checked. The API is
-fixed at 35; stable emulator, platform-tools, and API 35 system-image revisions
+fixed at 36. Stable emulator, platform-tools, and API 36 system-image revisions
 are resolved during each build. The image records them in
 `/opt/android-sdk-packages.txt`. Builds are therefore not bit-for-bit reproducible.
 Keep the resulting image by digest in your private registry if you need identical
@@ -155,6 +155,8 @@ Additional ADB commands run inside the selected container:
 python3 android_runner.py --session chat-one adb -- shell getprop ro.build.version.sdk
 python3 android_runner.py --session chat-one adb -- shell pm clear com.example.app
 ```
+
+The first command should return `36` for the Android 16 emulator.
 
 Do not use raw `adb` output redirection for screenshots on Windows; use the
 `screenshot` command to preserve bytes. This version deliberately publishes no

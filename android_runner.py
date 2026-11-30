@@ -13,6 +13,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent
 SERIAL = "emulator-5554"
+ANDROID_API = 36
 
 
 class RunnerError(Exception):
@@ -87,7 +88,7 @@ class Runner:
                 raise RunnerError("Session already exists. Use status, or stop it before creating a fresh session.")
             self.run(self.compose + ["up", "--detach", "--no-build", "--wait", "--wait-timeout", str(args.timeout), "emulator"],
                      timeout=args.timeout + 60)
-            print(f"Session {self.session} is ready (API 35).")
+            print(f"Session {self.session} is ready (API {ANDROID_API}).")
         elif command == "stop":
             self.run(self.compose + ["down", "--volumes", "--remove-orphans"], timeout=120)
         elif command == "status":
@@ -162,7 +163,7 @@ def parser():
     p.add_argument("--context", help="Docker context, including SSH contexts for remote Linux hosts")
     p.add_argument("--env-file", help="Compose environment file (default: .env beside this script)")
     sub = p.add_subparsers(dest="command", required=True)
-    build = sub.add_parser("build", help="Build API 35 image on the selected Docker host")
+    build = sub.add_parser("build", help=f"Build API {ANDROID_API} image on the selected Docker host")
     build.add_argument("--accept-licenses", action="store_true", help="Accept Android SDK licenses during image build")
     build.add_argument("--timeout", type=int, default=3600)
     sub.add_parser("doctor")

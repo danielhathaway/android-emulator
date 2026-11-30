@@ -1,4 +1,28 @@
-# API 35 runner verification
+# Android emulator runner verification
+
+## API 36 cold boot on November 30, 2026
+
+- Built `codex-android-emulator:api36` on Linux x86_64 with Docker Engine
+  29.10.0. The image used Android Emulator 37.3.10.0 and the API 36 Google APIs
+  x86_64 system image.
+- Started a fresh `api36-verify-01a22ceb` session in Docker context `default`.
+  The emulator reported usable KVM and completed its cold boot in 76.4 seconds.
+  Compose marked the session healthy. ADB reported `sys.boot_completed=1`,
+  `ro.build.version.release=16`, and `ro.build.version.sdk=36`.
+- After boot, the launcher showed a **System UI isn't responding** dialog.
+  Logcat recorded an ANR in `com.android.systemui` while executing
+  `KeyguardService` after a 20.7-second wait. The session continued to pass its
+  Compose health check during the dialog.
+- Selected **Wait** using the button bounds from the UI hierarchy. A fresh UI
+  dump and screenshot confirmed that the dialog had cleared and the launcher
+  was visible. The session was healthy and left running at the end of verification.
+
+Local evidence is saved under the git-ignored `artifacts/api36-verify-01a22ceb/`.
+`boot.log` and `boot-properties.txt` record boot and SDK checks.
+`post-boot-logcat.txt`, `ui.xml`, and `screen.png` capture the timeout.
+`ui-after-wait.xml` and `screen-after-wait.png` show the launcher after recovery.
+
+## API 35 runner verification
 
 Verified on November 3, 2026, with Linux x86_64 Docker Engine 29.9.2 and KVM.
 

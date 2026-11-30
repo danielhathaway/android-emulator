@@ -1,4 +1,4 @@
-# Using the API 35 emulator from a chat
+# Using the API 36 emulator from a chat
 
 - All software in this project should be compatible with the latest versions
   of Ubuntu LTS, Windows, and macOS. The client supports all three; the Docker
