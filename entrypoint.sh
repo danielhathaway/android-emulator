@@ -21,4 +21,4 @@ EOF
 adb start-server
 exec emulator -avd codex -port 5554 -accel on \
     -no-window -no-audio -no-boot-anim -no-snapshot \
-    -gpu software -memory 2048 -cores 2 -no-metrics
+    -gpu software -memory 3072 -cores 4 -no-metrics

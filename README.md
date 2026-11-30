@@ -16,9 +16,12 @@ network API server, or MCP server is required by the client.
   or macOS. Windows/macOS clients use a remote Linux runner through a Docker
   SSH context. The Python CLI uses argument arrays and writes image bytes
   directly, including on Windows.
-- Start with 4 CPU cores, 8 GiB RAM, and 20 GiB free disk on the runner for one
-  emulator. Each session is limited to 2 CPUs and 4 GiB RAM; reserve additional
-  capacity for concurrent sessions, builds, and Docker images.
+- Start with 8 logical CPUs, 12 GiB RAM, and 20 GiB free disk on the runner for
+  one emulator. Each container can use up to 6 host CPUs and 6 GiB RAM. The
+  Android guest has 4 virtual CPUs and 3 GiB RAM. The extra host CPU capacity
+  lets software rendering and emulator I/O run alongside the guest during a
+  cold boot. Reserve additional capacity for concurrent sessions, builds, and
+  Docker images.
 - Build app APKs in the app project's existing Gradle environment. This image
   contains emulator tooling, not an app build toolchain. Native libraries in the
   APK must support x86_64; ARM-only APKs are not supported by this runner.

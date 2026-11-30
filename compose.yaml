@@ -13,8 +13,9 @@ services:
     group_add:
       - "${KVM_GID:?Set KVM_GID to the numeric group ID of /dev/kvm on the Docker host}"
     shm_size: 1gb
-    mem_limit: 4g
-    cpus: 2.0
+    mem_limit: 6g
+    # Leave CPU headroom for the host-side software renderer and emulator I/O.
+    cpus: 6.0
     security_opt:
       - no-new-privileges:true
     cap_drop:

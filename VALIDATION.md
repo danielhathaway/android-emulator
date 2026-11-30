@@ -38,6 +38,40 @@ Local evidence is saved under the git-ignored `artifacts/api36-recheck-01a22ceb/
 `boot.log` and `boot-properties.txt` record the boot and SDK checks.
 `logcat.txt` and `anr-events.txt` contain the System UI timeout details.
 
+## API 36 System UI timeout investigation on November 30, 2026
+
+Repeated cold boots on the same Linux KVM host with the same Android SDK
+packages, software renderer, and display settings. System UI and several other
+Android processes timed out during first-boot startup. In the baseline run,
+Docker throttled CPU in 865 of 1,536 measured periods and the guest reported high
+CPU and I/O pressure. Increasing the container limits reduced boot time, but
+System UI still timed out with the original guest resources. Android counts cold
+startup against the service timeout. [Android ANR documentation](https://developer.android.com/topic/performance/anrs/diagnose-and-fix-anrs#execute-service-timeout)
+
+| Session prefix | Container limit | Android guest | Cold boot | System UI startup | System UI ANR |
+| --- | --- | --- | ---: | ---: | --- |
+| `api36-anr-base` | 2 CPUs, 4 GiB | 2 vCPUs, 2 GiB | 112.1 s | 60.0 s | `SystemUIService` |
+| `api36-anr-cpu4` | 4 CPUs, 4 GiB | 2 vCPUs, 2 GiB | 85.4 s | 45.8 s | `KeyguardService` |
+| `api36-anr-host6` | 6 CPUs, 6 GiB | 2 vCPUs, 2 GiB | 69.4 s | 24.3 s | `KeyguardService` |
+| `api36-anr-guest4` | 6 CPUs, 6 GiB | 4 vCPUs, 3 GiB | 49.5 s | 3.3 s | None observed |
+| `api36-anr-confirm` | 6 CPUs, 6 GiB | 4 vCPUs, 3 GiB | 48.2 s | 2.4 s | None observed |
+
+Cold boot times come from the emulator log. System UI times come from its
+`StartServices` log entries. Both runs with the larger guest reported
+`sys.boot_completed=1` and `ro.build.version.sdk=36`. Their logcat and ANR event
+buffers showed no System UI timeout through 90 seconds after readiness, and
+their UI dumps and screenshots showed the launcher without a timeout dialog.
+The confirmation used the normal `codex-android-emulator:api36` tag after
+promoting the local image built from the existing SDK image and updated launch
+script. The comparison implicates resource contention during startup. Guest CPU
+and RAM changed together, so the run does not isolate their individual effects.
+
+All investigation sessions were stopped after capture. Local evidence is under
+`artifacts/` in the folders matching the session prefixes above with the suffix
+`-01a22ceb`. Each contains the boot log, logcat, `anr-events.txt`, container
+resource counters, and a screenshot. The confirmation also includes the guest
+resource check and the ANR event buffer collected immediately before stopping.
+
 ## API 35 runner verification
 
 Verified on November 3, 2026, with Linux x86_64 Docker Engine 29.9.2 and KVM.
