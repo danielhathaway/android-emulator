@@ -22,6 +22,22 @@ Local evidence is saved under the git-ignored `artifacts/api36-verify-01a22ceb/`
 `post-boot-logcat.txt`, `ui.xml`, and `screen.png` capture the timeout.
 `ui-after-wait.xml` and `screen-after-wait.png` show the launcher after recovery.
 
+## Second API 36 cold boot on November 30, 2026
+
+- Started a fresh `api36-recheck-01a22ceb` session with
+  `codex-android-emulator:api36` in Docker context `default`. The emulator
+  completed its cold boot in 71.8 seconds and Compose marked it healthy.
+  ADB reported `sys.boot_completed=1` and `ro.build.version.sdk=36`.
+- The System UI timeout recurred. Logcat recorded an ANR in
+  `com.android.systemui` while executing `SystemUIService` after a 20.2-second
+  wait. The first run recorded the timeout in `KeyguardService`.
+- Saved the evidence, stopped the session, and verified that Docker removed
+  its container and network.
+
+Local evidence is saved under the git-ignored `artifacts/api36-recheck-01a22ceb/`.
+`boot.log` and `boot-properties.txt` record the boot and SDK checks.
+`logcat.txt` and `anr-events.txt` contain the System UI timeout details.
+
 ## API 35 runner verification
 
 Verified on November 3, 2026, with Linux x86_64 Docker Engine 29.9.2 and KVM.
