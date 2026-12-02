@@ -2,6 +2,7 @@ from contextlib import redirect_stderr
 import importlib.util
 from io import StringIO
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -17,6 +18,38 @@ spec.loader.exec_module(runner)
 class RunnerTests(unittest.TestCase):
     def parse(self, *argv):
         return runner.parser().parse_args(["--session", "chat-one", *argv])
+
+    def test_emulator_api_and_port_configuration_stay_in_sync(self):
+        def read_config(name):
+            source = (runner.ROOT / name).read_text(encoding="utf-8")
+            return re.sub(r"(?m)^[ \t]*#.*$", "", source)
+
+        dockerfile = read_config("Dockerfile")
+        compose = read_config("compose.yaml")
+        entrypoint = read_config("entrypoint.sh")
+        api = str(runner.ANDROID_API)
+        api_variable = "${ANDROID_API}"
+        system_image = r'"system-images;android-([^;"]+);'
+        api_checks = [
+            ("Dockerfile API default", dockerfile, r"^ARG[ \t]+ANDROID_API=(\d+)$", api),
+            ("Compose build API", compose, r'^\s*ANDROID_API:[ \t]*["\']?(\d+)["\']?[ \t]*$', api),
+            ("Compose image tag", compose, r"^\s*image:[ \t]*codex-android-emulator:api(\d+)[ \t]*$", api),
+            ("Dockerfile runtime API", dockerfile.replace("\\\n", " "),
+             r"^ENV[ \t]+.*\bANDROID_API=(\S+)", api_variable),
+            ("Dockerfile system image", dockerfile, system_image, api_variable),
+            ("Entrypoint system image", entrypoint, system_image, api_variable),
+        ]
+        for setting, source, pattern, expected in api_checks:
+            with self.subTest(setting=setting):
+                self.assertEqual(re.findall(pattern, source, re.MULTILINE), [expected])
+
+        ports = re.findall(r"^exec[ \t]+emulator\b.*[ \t]-port[ \t]+(\d+)\b",
+                           entrypoint.replace("\\\n", " "), re.MULTILINE)
+        self.assertEqual([f"emulator-{port}" for port in ports], [runner.SERIAL], "Entrypoint emulator port")
+
+        healthcheck = "\n".join(re.findall(r"^[ \t]+test:[^\n]*", compose, re.MULTILINE))
+        serials = re.findall(r"\badb\b(?:[ \t]+-s[ \t]+([^\s\"']+))?", healthcheck)
+        self.assertEqual(set(serials), {runner.SERIAL}, "Compose health-check ADB targets")
 
     def test_session_names_and_remote_context_isolation(self):
         for name in ["../other", "Chat One", "-p-other", "", "x" * 41]:
@@ -68,7 +101,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(run.call_args_list, [
                     call(docker + ["exec", "-i", "container-id", "sh", "-c", 'umask 077; cat > "$1"', "sh", remote],
                          stdin=ANY),
-                    call(docker + ["exec", "container-id", "adb", "-s", "emulator-5554", "install", "-r", remote],
+                    call(docker + ["exec", "container-id", "adb", "-s", runner.SERIAL, "install", "-r", remote],
                          capture=False, timeout=300),
                     call(docker + ["exec", "container-id", "rm", "-f", remote]),
                 ])
@@ -191,7 +224,7 @@ class RunnerTests(unittest.TestCase):
         with patch.object(service, "container", return_value="only-this-container"), patch.object(service, "run") as run:
             service.execute(self.parse("adb", "--", "shell", "getprop", "ro.build.version.sdk"))
             self.assertEqual(run.call_args.args[0], ["docker", "--context", "remote", "exec",
-                             "only-this-container", "adb", "-s", "emulator-5554",
+                             "only-this-container", "adb", "-s", runner.SERIAL,
                              "shell", "getprop", "ro.build.version.sdk"])
 
 
