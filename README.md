@@ -88,10 +88,12 @@ environment. APK uploads and artifact downloads use Docker's connection; the app
 repository and its paths do not need to exist on the remote runner.
 
 `doctor` checks the Docker connection, host architecture, Compose availability,
-and configuration. It cannot prove KVM is usable: `start` checks acceleration in
-the container and waits for Android boot completion **and** package-manager
-readiness. Allow several minutes on the first boot. If startup fails, the session
-is retained for diagnosis:
+and configuration. `start` checks acceleration in the container and waits for
+Android boot completion, package-manager readiness, and a valid UI hierarchy.
+Docker can report the container as healthy while `start` is still waiting for
+the UI. The existing `start --timeout` covers both readiness checks. Allow
+several minutes on the first boot. If startup fails, the session is retained
+for diagnosis:
 
 ```sh
 python3 android_runner.py --session chat-one status

@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 from io import StringIO
 from pathlib import Path
@@ -67,6 +67,63 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(runner.RunnerError):
                 service.execute(self.parse("start"))
             run.assert_not_called()
+
+    def test_start_waits_for_a_valid_ui_hierarchy_after_compose_is_healthy(self):
+        service = runner.Runner("chat-one")
+        stdout = StringIO()
+        null_root = runner.UI_DUMP_NULL_ROOT.encode()
+        idle = b"ERROR: could not get idle state."
+        replies = iter([null_root, b"", idle, b"", null_root, b"", b"", b"<hierarchy><node/></hierarchy>", b""])
+
+        def adb_reply(*args, **kwargs):
+            run.assert_called_once()
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(kwargs["container"], "container-id")
+            return next(replies)
+
+        with patch.object(service, "container", side_effect=[None, "container-id"]) as lookup, \
+                patch.object(service, "run") as run, patch.object(service, "adb", side_effect=adb_reply) as adb, \
+                patch.object(runner, "monotonic", return_value=10), patch.object(runner, "sleep") as sleep, \
+                redirect_stdout(stdout):
+            service.execute(self.parse("start", "--timeout", "30"))
+
+        self.assertEqual(lookup.call_args_list, [call(required=False), call(timeout=30)])
+        self.assertEqual(sleep.call_args_list, [call(3)] * 3)
+        self.assertEqual(adb.call_count, 9)
+        read = adb.call_args_list[-2]
+        remote = shlex.split(adb.call_args_list[-3].args[1])[2]
+        self.assertEqual(read, call("exec-out", "cat", remote, capture=True, container="container-id", timeout=30))
+        self.assertEqual(adb.call_args, call("shell", f"rm -f {remote}", container="container-id", timeout=5))
+        self.assertIn("Session chat-one is ready", stdout.getvalue())
+
+    def test_start_ui_wait_uses_the_remaining_startup_timeout(self):
+        service = runner.Runner("chat-one")
+        now = 0
+        stdout = StringIO()
+
+        def compose_up(*args, **kwargs):
+            nonlocal now
+            now += 8
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch.object(service, "container", side_effect=[None, "container-id"]) as lookup, \
+                patch.object(service, "run", side_effect=compose_up) as run, \
+                patch.object(service, "adb", side_effect=[runner.UI_DUMP_NULL_ROOT.encode(), b""]) as adb, \
+                patch.object(runner, "monotonic", side_effect=lambda: now), \
+                patch.object(runner, "sleep", side_effect=advance) as sleep, redirect_stdout(stdout):
+            with self.assertRaisesRegex(runner.RunnerError, "Timed out waiting for the Android UI"):
+                service.execute(self.parse("start", "--timeout", "10"))
+
+        self.assertEqual(lookup.call_args, call(timeout=2))
+        sleep.assert_called_once_with(2)
+        run.assert_called_once()
+        self.assertEqual(adb.call_count, 2)
+        self.assertEqual(adb.call_args_list[0].kwargs["timeout"], 2)
+        self.assertTrue(adb.call_args.args[1].startswith("rm -f "))
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_android_shell_text_is_quoted(self):
         service = runner.Runner("chat-one")
