@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+from time import sleep
 import uuid
 from xml.etree import ElementTree
 
@@ -113,23 +114,32 @@ class Runner:
 
     def capture_ui(self, output):
         container = self.container()
-        remote = f"/data/local/tmp/codex-window-{uuid.uuid4().hex}.xml"
-        remove = shlex.join(("rm", "-f", remote))
-        with cleanup_after(lambda: self.adb("shell", remove, container=container)):
-            # uiautomator can report an error on stderr with a zero exit status.
-            dump = shlex.join(("uiautomator", "dump", remote)) + " 2>&1"
-            status = self.adb("shell", dump, capture=True, container=container)
-            for line in status.decode(errors="replace").splitlines():
-                if line.lstrip().startswith("ERROR:"):
-                    raise RunnerError(f"UI hierarchy dump failed: {line.strip()}")
-            data = self.adb("exec-out", "cat", remote, capture=True, container=container)
-            try:
-                hierarchy = ElementTree.fromstring(data)
-                if hierarchy.tag != "hierarchy":
-                    raise ValueError(f"Unexpected UI hierarchy root: {hierarchy.tag!r}")
-            except (ElementTree.ParseError, LookupError, ValueError) as exc:
-                raise RunnerError("Emulator did not return a valid UI hierarchy XML document.") from exc
-        self.save(output, data)
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                sleep(3)
+            remote = f"/data/local/tmp/codex-window-{uuid.uuid4().hex}.xml"
+            remove = shlex.join(("rm", "-f", remote))
+            with cleanup_after(lambda: self.adb("shell", remove, container=container)):
+                # uiautomator can report an error on stderr with a zero exit status.
+                dump = shlex.join(("uiautomator", "dump", remote)) + " 2>&1"
+                status = self.adb("shell", dump, capture=True, container=container)
+                errors = [line.strip() for line in status.decode(errors="replace").splitlines()
+                          if line.lstrip().startswith("ERROR:")]
+                # Android can briefly lack a root node while the launcher starts.
+                if errors == ["ERROR: null root node returned by UiTestAutomationBridge."] and attempt < max_attempts:
+                    continue
+                if errors:
+                    raise RunnerError(f"UI hierarchy dump failed: {errors[0]}")
+                data = self.adb("exec-out", "cat", remote, capture=True, container=container)
+                try:
+                    hierarchy = ElementTree.fromstring(data)
+                    if hierarchy.tag != "hierarchy":
+                        raise ValueError(f"Unexpected UI hierarchy root: {hierarchy.tag!r}")
+                except (ElementTree.ParseError, LookupError, ValueError) as exc:
+                    raise RunnerError("Emulator did not return a valid UI hierarchy XML document.") from exc
+            self.save(output, data)
+            return
 
     def instrument(self, component, output, timeout):
         result = self.shell("am", "instrument", "-w", "-r", component, capture=True, timeout=timeout)
