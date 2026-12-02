@@ -6,7 +6,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import ANY, call, patch
 
 
 spec = importlib.util.spec_from_file_location("android_runner", Path(__file__).resolve().parents[1] / "android_runner.py")
@@ -58,28 +58,51 @@ class RunnerTests(unittest.TestCase):
             apk = Path(directory) / "app with spaces.apk"
             apk.write_bytes(b"apk")
             with patch.object(service, "container", side_effect=["container-id", "replacement"]) as lookup, \
-                    patch.object(service, "run", side_effect=[b"", b"", runner.RunnerError("install failed"), b""]) as run:
+                    patch.object(service, "run", side_effect=[b"", runner.RunnerError("install failed"), b""]) as run:
                 with self.assertRaisesRegex(runner.RunnerError, "install failed"):
                     service.execute(self.parse("install", str(apk)))
                 lookup.assert_called_once_with()
                 docker = ["docker", "--context", "remote"]
-                upload = run.call_args_list[0].args[0][-1]
-                _, remote = upload.split(":", 1)
+                remote = run.call_args_list[0].args[0][-1]
                 self.assertRegex(remote, r"^/tmp/[0-9a-f]{32}\.apk$")
                 self.assertEqual(run.call_args_list, [
-                    call(docker + ["cp", str(apk.resolve()), f"container-id:{remote}"]),
-                    call(docker + ["exec", "--user", "0", "container-id", "chmod", "644", remote]),
+                    call(docker + ["exec", "-i", "container-id", "sh", "-c", 'umask 077; cat > "$1"', "sh", remote],
+                         stdin=ANY),
                     call(docker + ["exec", "container-id", "adb", "-s", "emulator-5554", "install", "-r", remote],
                          capture=False, timeout=300),
-                    call(docker + ["exec", "--user", "0", "container-id", "rm", "-f", remote]),
+                    call(docker + ["exec", "container-id", "rm", "-f", remote]),
                 ])
+
+    def test_install_streams_apk_bytes_to_docker_stdin(self):
+        service = runner.Runner("chat-one")
+        data = b"PK\x03\x04\x00\xff\r\n"
+
+        def run_subprocess(argv, *, stdin, **kwargs):
+            if argv[1:3] == ["exec", "-i"]:
+                self.assertEqual(stdin.read(), data)
+            else:
+                self.assertIsNone(stdin)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "app with spaces.apk"
+            apk.write_bytes(data)
+            with patch.object(service, "container", return_value="container-id"), \
+                    patch.object(subprocess, "run", side_effect=run_subprocess) as run:
+                service.execute(self.parse("install", str(apk)))
+
+        stage, install, cleanup = run.call_args_list
+        remote = stage.args[0][-1]
+        self.assertEqual(stage.args[0][:4], ["docker", "exec", "-i", "container-id"])
+        self.assertEqual(install.args[0][-3:], ["install", "-r", remote])
+        self.assertEqual(cleanup.args[0][-3:], ["rm", "-f", remote])
 
     def test_install_preserves_primary_failure_when_cleanup_fails(self):
         service = runner.Runner("chat-one")
         with tempfile.TemporaryDirectory() as directory:
             apk = Path(directory) / "app.apk"
             apk.write_bytes(b"apk")
-            for stage, completed in [("upload", []), ("install", [b"", b""])]:
+            for stage, completed in [("upload", []), ("install", [b""])]:
                 with self.subTest(stage=stage):
                     errors = StringIO()
                     results = completed + [runner.RunnerError(f"{stage} failed"), runner.RunnerError("remove failed")]

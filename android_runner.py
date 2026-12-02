@@ -49,9 +49,9 @@ class Runner:
         self.compose += ["-f", str(ROOT / "compose.yaml"), "-p", f"codex-android-{session or 'build'}"]
 
     @staticmethod
-    def run(argv, *, capture=False, timeout=120, env=None):
+    def run(argv, *, capture=False, timeout=120, env=None, stdin=None):
         try:
-            result = subprocess.run(argv, capture_output=capture, timeout=timeout, env=env, check=False)
+            result = subprocess.run(argv, stdin=stdin, capture_output=capture, timeout=timeout, env=env, check=False)
         except FileNotFoundError as exc:
             raise RunnerError(f"Executable not found: {argv[0]}. Install Docker CLI with Compose v2.") from exc
         except subprocess.TimeoutExpired as exc:
@@ -92,11 +92,11 @@ class Runner:
             raise RunnerError(f"Expected an existing APK file: {apk}")
         container = self.container()
         remote = f"/tmp/{uuid.uuid4().hex}.apk"
-        root_exec = self.docker + ["exec", "--user", "0", container]
-        with cleanup_after(lambda: self.run(root_exec + ["rm", "-f", remote])):
-            self.run(self.docker + ["cp", str(apk), f"{container}:{remote}"])
-            # Docker copies files as root. Ensure the non-root ADB user can read the APK.
-            self.run(root_exec + ["chmod", "644", remote])
+        with cleanup_after(lambda: self.run(self.docker + ["exec", container, "rm", "-f", remote])):
+            # Stage the APK as the container user that runs ADB.
+            with apk.open("rb") as source:
+                self.run(self.docker + ["exec", "-i", container, "sh", "-c", 'umask 077; cat > "$1"', "sh", remote],
+                         stdin=source)
             self.adb("install", "-r", remote, timeout=300, container=container)
 
     def capture_ui(self, output):
