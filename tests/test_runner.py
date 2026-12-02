@@ -1,9 +1,13 @@
+from contextlib import redirect_stderr
 import importlib.util
+from io import StringIO
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, call, patch
 
 
 spec = importlib.util.spec_from_file_location("android_runner", Path(__file__).resolve().parents[1] / "android_runner.py")
@@ -14,6 +18,38 @@ spec.loader.exec_module(runner)
 class RunnerTests(unittest.TestCase):
     def parse(self, *argv):
         return runner.parser().parse_args(["--session", "chat-one", *argv])
+
+    def test_emulator_api_and_port_configuration_stay_in_sync(self):
+        def read_config(name):
+            source = (runner.ROOT / name).read_text(encoding="utf-8")
+            return re.sub(r"(?m)^[ \t]*#.*$", "", source)
+
+        dockerfile = read_config("Dockerfile")
+        compose = read_config("compose.yaml")
+        entrypoint = read_config("entrypoint.sh")
+        api = str(runner.ANDROID_API)
+        api_variable = "${ANDROID_API}"
+        system_image = r'"system-images;android-([^;"]+);'
+        api_checks = [
+            ("Dockerfile API default", dockerfile, r"^ARG[ \t]+ANDROID_API=(\d+)$", api),
+            ("Compose build API", compose, r'^\s*ANDROID_API:[ \t]*["\']?(\d+)["\']?[ \t]*$', api),
+            ("Compose image tag", compose, r"^\s*image:[ \t]*codex-android-emulator:api(\d+)[ \t]*$", api),
+            ("Dockerfile runtime API", dockerfile.replace("\\\n", " "),
+             r"^ENV[ \t]+.*\bANDROID_API=(\S+)", api_variable),
+            ("Dockerfile system image", dockerfile, system_image, api_variable),
+            ("Entrypoint system image", entrypoint, system_image, api_variable),
+        ]
+        for setting, source, pattern, expected in api_checks:
+            with self.subTest(setting=setting):
+                self.assertEqual(re.findall(pattern, source, re.MULTILINE), [expected])
+
+        ports = re.findall(r"^exec[ \t]+emulator\b.*[ \t]-port[ \t]+(\d+)\b",
+                           entrypoint.replace("\\\n", " "), re.MULTILINE)
+        self.assertEqual([f"emulator-{port}" for port in ports], [runner.SERIAL], "Entrypoint emulator port")
+
+        healthcheck = "\n".join(re.findall(r"^[ \t]+test:[^\n]*", compose, re.MULTILINE))
+        serials = re.findall(r"\badb\b(?:[ \t]+-s[ \t]+([^\s\"']+))?", healthcheck)
+        self.assertEqual(set(serials), {runner.SERIAL}, "Compose health-check ADB targets")
 
     def test_session_names_and_remote_context_isolation(self):
         for name in ["../other", "Chat One", "-p-other", "", "x" * 41]:
@@ -49,19 +85,117 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(runner.RunnerError):
                 service.execute(self.parse("screenshot"))
 
-    def test_install_cleans_upload_after_adb_failure(self):
+    def test_install_uses_one_container_and_cleans_upload_after_adb_failure(self):
         service = runner.Runner("chat-one", context="remote")
         with tempfile.TemporaryDirectory() as directory:
             apk = Path(directory) / "app with spaces.apk"
             apk.write_bytes(b"apk")
-            with patch.object(service, "container", return_value="container-id"), \
-                    patch.object(service, "run") as run, \
-                    patch.object(service, "adb", side_effect=runner.RunnerError("install failed")):
+            with patch.object(service, "container", side_effect=["container-id", "replacement"]) as lookup, \
+                    patch.object(service, "run", side_effect=[b"", runner.RunnerError("install failed"), b""]) as run:
                 with self.assertRaisesRegex(runner.RunnerError, "install failed"):
                     service.execute(self.parse("install", str(apk)))
-                calls = [call.args[0] for call in run.call_args_list]
-                self.assertEqual(calls[0][:5], ["docker", "--context", "remote", "cp", str(apk)])
-                self.assertEqual(calls[-1][-3:-1], ["rm", "-f"])
+                lookup.assert_called_once_with()
+                docker = ["docker", "--context", "remote"]
+                remote = run.call_args_list[0].args[0][-1]
+                self.assertRegex(remote, r"^/tmp/[0-9a-f]{32}\.apk$")
+                self.assertEqual(run.call_args_list, [
+                    call(docker + ["exec", "-i", "container-id", "sh", "-c", 'umask 077; cat > "$1"', "sh", remote],
+                         stdin=ANY),
+                    call(docker + ["exec", "container-id", "adb", "-s", runner.SERIAL, "install", "-r", remote],
+                         capture=False, timeout=300),
+                    call(docker + ["exec", "container-id", "rm", "-f", remote]),
+                ])
+
+    def test_install_streams_apk_bytes_to_docker_stdin(self):
+        service = runner.Runner("chat-one")
+        data = b"PK\x03\x04\x00\xff\r\n"
+
+        def run_subprocess(argv, *, stdin, **kwargs):
+            if argv[1:3] == ["exec", "-i"]:
+                self.assertEqual(stdin.read(), data)
+            else:
+                self.assertIsNone(stdin)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "app with spaces.apk"
+            apk.write_bytes(data)
+            with patch.object(service, "container", return_value="container-id"), \
+                    patch.object(subprocess, "run", side_effect=run_subprocess) as run:
+                service.execute(self.parse("install", str(apk)))
+
+        stage, install, cleanup = run.call_args_list
+        remote = stage.args[0][-1]
+        self.assertEqual(stage.args[0][:4], ["docker", "exec", "-i", "container-id"])
+        self.assertEqual(install.args[0][-3:], ["install", "-r", remote])
+        self.assertEqual(cleanup.args[0][-3:], ["rm", "-f", remote])
+
+    def test_install_preserves_primary_failure_when_cleanup_fails(self):
+        service = runner.Runner("chat-one")
+        with tempfile.TemporaryDirectory() as directory:
+            apk = Path(directory) / "app.apk"
+            apk.write_bytes(b"apk")
+            for stage, completed in [("upload", []), ("install", [b""])]:
+                with self.subTest(stage=stage):
+                    errors = StringIO()
+                    results = completed + [runner.RunnerError(f"{stage} failed"), runner.RunnerError("remove failed")]
+                    with patch.object(service, "container", return_value="container-id"), \
+                            patch.object(service, "run", side_effect=results) as run, redirect_stderr(errors):
+                        with self.assertRaisesRegex(runner.RunnerError, f"^{stage} failed$"):
+                            service.execute(self.parse("install", str(apk)))
+                    self.assertEqual(run.call_args.args[0][-3:-1], ["rm", "-f"])
+                    self.assertIn("remove failed", errors.getvalue())
+
+    def test_ui_reads_and_removes_a_unique_dump_for_each_capture(self):
+        service = runner.Runner("chat-one")
+        data = b'<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"/>'
+        paths = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "ui.xml"
+            args = self.parse("ui", "--output", str(output))
+            for _ in range(2):
+                with patch.object(service, "container", return_value="container-id") as lookup, \
+                        patch.object(service, "adb", side_effect=[b"", data, b""]) as adb:
+                    service.execute(args)
+                lookup.assert_called_once_with()
+                remote = adb.call_args_list[1].args[2]
+                self.assertRegex(remote, r"^/data/local/tmp/codex-window-[0-9a-f]{32}\.xml$")
+                self.assertEqual(shlex.split(adb.call_args_list[0].args[1]),
+                                 ["uiautomator", "dump", remote, "2>&1"])
+                self.assertEqual(adb.call_args_list[1:], [
+                    call("exec-out", "cat", remote, capture=True, container="container-id"),
+                    call("shell", f"rm -f {remote}", container="container-id"),
+                ])
+                self.assertEqual(output.read_bytes(), data)
+                paths.append(remote)
+        self.assertNotEqual(*paths)
+
+    def test_ui_dump_error_does_not_read_or_overwrite_prior_output(self):
+        service = runner.Runner("chat-one")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "ui.xml"
+            output.write_bytes(b'<hierarchy rotation="1"/>')
+            with patch.object(service, "container", return_value="container-id"), \
+                    patch.object(service, "adb", side_effect=[b"ERROR: could not get idle state.\n", b""]) as adb:
+                with self.assertRaisesRegex(runner.RunnerError, "could not get idle state"):
+                    service.execute(self.parse("ui", "--output", str(output)))
+            dump, cleanup = adb.call_args_list
+            remote = shlex.split(dump.args[1])[2]
+            self.assertEqual(cleanup, call("shell", f"rm -f {remote}", container="container-id"))
+            self.assertEqual(output.read_bytes(), b'<hierarchy rotation="1"/>')
+
+    def test_ui_rejects_missing_malformed_or_unrelated_xml(self):
+        service = runner.Runner("chat-one")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "ui.xml"
+            args = self.parse("ui", "--output", str(output))
+            for data in [b"", b"<hierarchy>", b"<other/>"]:
+                with self.subTest(data=data), patch.object(service, "container", return_value="container-id"), \
+                        patch.object(service, "adb", side_effect=[b"", data, b""]) as adb:
+                    with self.assertRaisesRegex(runner.RunnerError, "valid UI hierarchy XML"):
+                        service.execute(args)
+                    self.assertTrue(adb.call_args.args[1].startswith("rm -f "))
+                    self.assertFalse(output.exists())
 
     def test_instrumentation_failure_despite_zero_adb_exit(self):
         service = runner.Runner("chat-one")
@@ -90,7 +224,7 @@ class RunnerTests(unittest.TestCase):
         with patch.object(service, "container", return_value="only-this-container"), patch.object(service, "run") as run:
             service.execute(self.parse("adb", "--", "shell", "getprop", "ro.build.version.sdk"))
             self.assertEqual(run.call_args.args[0], ["docker", "--context", "remote", "exec",
-                             "only-this-container", "adb", "-s", "emulator-5554",
+                             "only-this-container", "adb", "-s", runner.SERIAL,
                              "shell", "getprop", "ro.build.version.sdk"])
 
 
