@@ -184,6 +184,46 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(cleanup, call("shell", f"rm -f {remote}", container="container-id"))
             self.assertEqual(output.read_bytes(), b'<hierarchy rotation="1"/>')
 
+    def test_ui_retries_null_root_with_a_fresh_dump_path(self):
+        service = runner.Runner("chat-one")
+        null_root = b"ERROR: null root node returned by UiTestAutomationBridge.\n"
+        data = b'<hierarchy rotation="0"/>'
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "ui.xml"
+            with patch.object(service, "container", return_value="container-id") as lookup, \
+                    patch.object(service, "adb", side_effect=[null_root, b"", b"", data, b""]) as adb, \
+                    patch.object(runner, "sleep") as sleep:
+                service.execute(self.parse("ui", "--output", str(output)))
+            self.assertEqual(output.read_bytes(), data)
+        lookup.assert_called_once_with()
+        sleep.assert_called_once_with(3)
+        first_dump, first_cleanup, second_dump, read, second_cleanup = adb.call_args_list
+        first_path = shlex.split(first_dump.args[1])[2]
+        second_path = shlex.split(second_dump.args[1])[2]
+        self.assertNotEqual(first_path, second_path)
+        self.assertEqual(first_cleanup, call("shell", f"rm -f {first_path}", container="container-id"))
+        self.assertEqual(read, call("exec-out", "cat", second_path, capture=True, container="container-id"))
+        self.assertEqual(second_cleanup, call("shell", f"rm -f {second_path}", container="container-id"))
+
+    def test_ui_stops_retrying_after_three_null_roots(self):
+        service = runner.Runner("chat-one")
+        null_root = b"ERROR: null root node returned by UiTestAutomationBridge.\n"
+        original = b'<hierarchy rotation="1"/>'
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "ui.xml"
+            output.write_bytes(original)
+            with patch.object(service, "container", return_value="container-id"), \
+                    patch.object(service, "adb", side_effect=[null_root, b""] * 3) as adb, \
+                    patch.object(runner, "sleep") as sleep:
+                with self.assertRaisesRegex(runner.RunnerError, "null root node"):
+                    service.execute(self.parse("ui", "--output", str(output)))
+            self.assertEqual(output.read_bytes(), original)
+        self.assertEqual(sleep.call_args_list, [call(3), call(3)])
+        self.assertEqual(adb.call_count, 6)
+        for dump, cleanup in zip(adb.call_args_list[::2], adb.call_args_list[1::2]):
+            remote = shlex.split(dump.args[1])[2]
+            self.assertEqual(cleanup, call("shell", f"rm -f {remote}", container="container-id"))
+
     def test_ui_rejects_missing_malformed_or_unrelated_xml(self):
         service = runner.Runner("chat-one")
         with tempfile.TemporaryDirectory() as directory:
