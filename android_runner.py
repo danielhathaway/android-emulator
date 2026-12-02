@@ -9,7 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
-from time import sleep
+from time import monotonic, sleep
 import uuid
 from xml.etree import ElementTree
 
@@ -17,10 +17,24 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parent
 SERIAL = "emulator-5554"
 ANDROID_API = 36
+UI_DUMP_NULL_ROOT = "ERROR: null root node returned by UiTestAutomationBridge."
 
 
 class RunnerError(Exception):
     pass
+
+
+class UiDumpError(RunnerError):
+    def __init__(self, errors):
+        self.errors = errors
+        super().__init__(f"UI hierarchy dump failed: {errors[0]}")
+
+
+def ui_start_time_remaining(deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise RunnerError("Timed out waiting for the Android UI to become ready. Use status or boot-log to diagnose.")
+    return remaining
 
 
 @contextmanager
@@ -62,8 +76,9 @@ class Runner:
             raise RunnerError(f"Command failed ({result.returncode}): {shlex.join(argv)}\n{detail}")
         return result.stdout if capture else b""
 
-    def container(self, required=True):
-        ids = self.run(self.compose + ["ps", "--all", "--quiet", "emulator"], capture=True).decode().split()
+    def container(self, required=True, *, timeout=120):
+        ids = self.run(self.compose + ["ps", "--all", "--quiet", "emulator"],
+                       capture=True, timeout=timeout).decode().split()
         if len(ids) > 1:
             raise RunnerError("Expected one emulator per session.")
         if not ids and required:
@@ -112,34 +127,57 @@ class Runner:
             raise RunnerError(f"No launcher activity found for {package}; pass --activity package/activity.")
         self.shell("am", "start", "-W", "-n", resolved[-1])
 
+    def read_ui_dump(self, container, *, deadline=None):
+        def read(*args):
+            options = {} if deadline is None else {"timeout": min(120, ui_start_time_remaining(deadline))}
+            return self.adb(*args, capture=True, container=container, **options)
+
+        remote = f"/data/local/tmp/codex-window-{uuid.uuid4().hex}.xml"
+        remove = shlex.join(("rm", "-f", remote))
+        # Allow cleanup to finish even if the readiness deadline has expired.
+        cleanup_options = {} if deadline is None else {"timeout": 5}
+        with cleanup_after(lambda: self.adb("shell", remove, container=container, **cleanup_options)):
+            # uiautomator can report an error on stderr with a zero exit status.
+            dump = shlex.join(("uiautomator", "dump", remote)) + " 2>&1"
+            status = read("shell", dump)
+            errors = [line.strip() for line in status.decode(errors="replace").splitlines()
+                      if line.lstrip().startswith("ERROR:")]
+            if errors:
+                raise UiDumpError(errors)
+            data = read("exec-out", "cat", remote)
+            try:
+                hierarchy = ElementTree.fromstring(data)
+                if hierarchy.tag != "hierarchy":
+                    raise ValueError(f"Unexpected UI hierarchy root: {hierarchy.tag!r}")
+            except (ElementTree.ParseError, LookupError, ValueError) as exc:
+                raise RunnerError("Emulator did not return a valid UI hierarchy XML document.") from exc
+        return data
+
+    def wait_for_ui(self, deadline):
+        container = self.container(timeout=min(120, ui_start_time_remaining(deadline)))
+        while True:
+            ui_start_time_remaining(deadline)
+            try:
+                self.read_ui_dump(container, deadline=deadline)
+                return
+            except UiDumpError as exc:
+                if exc.errors not in ([UI_DUMP_NULL_ROOT], ["ERROR: could not get idle state."]):
+                    raise
+                sleep(min(3, ui_start_time_remaining(deadline)))
+
     def capture_ui(self, output):
         container = self.container()
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
-            if attempt > 1:
+            try:
+                data = self.read_ui_dump(container)
+            except UiDumpError as exc:
+                if exc.errors != [UI_DUMP_NULL_ROOT] or attempt == max_attempts:
+                    raise
                 sleep(3)
-            remote = f"/data/local/tmp/codex-window-{uuid.uuid4().hex}.xml"
-            remove = shlex.join(("rm", "-f", remote))
-            with cleanup_after(lambda: self.adb("shell", remove, container=container)):
-                # uiautomator can report an error on stderr with a zero exit status.
-                dump = shlex.join(("uiautomator", "dump", remote)) + " 2>&1"
-                status = self.adb("shell", dump, capture=True, container=container)
-                errors = [line.strip() for line in status.decode(errors="replace").splitlines()
-                          if line.lstrip().startswith("ERROR:")]
-                # Android can briefly lack a root node while the launcher starts.
-                if errors == ["ERROR: null root node returned by UiTestAutomationBridge."] and attempt < max_attempts:
-                    continue
-                if errors:
-                    raise RunnerError(f"UI hierarchy dump failed: {errors[0]}")
-                data = self.adb("exec-out", "cat", remote, capture=True, container=container)
-                try:
-                    hierarchy = ElementTree.fromstring(data)
-                    if hierarchy.tag != "hierarchy":
-                        raise ValueError(f"Unexpected UI hierarchy root: {hierarchy.tag!r}")
-                except (ElementTree.ParseError, LookupError, ValueError) as exc:
-                    raise RunnerError("Emulator did not return a valid UI hierarchy XML document.") from exc
-            self.save(output, data)
-            return
+            else:
+                self.save(output, data)
+                return
 
     def instrument(self, component, output, timeout):
         result = self.shell("am", "instrument", "-w", "-r", component, capture=True, timeout=timeout)
@@ -167,8 +205,10 @@ class Runner:
         elif command == "start":
             if self.container(required=False):
                 raise RunnerError("Session already exists. Use status, or stop it before creating a fresh session.")
+            deadline = monotonic() + args.timeout
             self.run(self.compose + ["up", "--detach", "--no-build", "--wait", "--wait-timeout", str(args.timeout), "emulator"],
                      timeout=args.timeout + 60)
+            self.wait_for_ui(deadline)
             print(f"Session {self.session} is ready (API {ANDROID_API}).")
         elif command == "stop":
             self.run(self.compose + ["down", "--volumes", "--remove-orphans"], timeout=120)
