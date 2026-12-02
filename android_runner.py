@@ -2,6 +2,7 @@
 """Portable Docker/ADB client. Python 3.12+, no third-party dependencies."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import uuid
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parent
@@ -18,6 +20,20 @@ ANDROID_API = 36
 
 class RunnerError(Exception):
     pass
+
+
+@contextmanager
+def cleanup_after(cleanup):
+    try:
+        yield
+    except BaseException:
+        try:
+            cleanup()
+        except (RunnerError, OSError) as exc:
+            print(f"Warning: cleanup failed: {exc}", file=sys.stderr)
+        raise
+    else:
+        cleanup()
 
 
 class Runner:
@@ -53,8 +69,10 @@ class Runner:
             raise RunnerError(f"Session {self.session!r} does not exist. Run start first.")
         return ids[0] if ids else None
 
-    def adb(self, *args, capture=False, timeout=120):
-        return self.run(self.docker + ["exec", self.container(), "adb", "-s", SERIAL, *args],
+    def adb(self, *args, capture=False, timeout=120, container=None):
+        if container is None:
+            container = self.container()
+        return self.run(self.docker + ["exec", container, "adb", "-s", SERIAL, *args],
                         capture=capture, timeout=timeout)
 
     def shell(self, *args, capture=False, timeout=120):
@@ -67,6 +85,39 @@ class Runner:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(data)
         print(output)
+
+    def install(self, path):
+        apk = Path(path).resolve()
+        if not apk.is_file() or apk.suffix.lower() != ".apk":
+            raise RunnerError(f"Expected an existing APK file: {apk}")
+        container = self.container()
+        remote = f"/tmp/{uuid.uuid4().hex}.apk"
+        root_exec = self.docker + ["exec", "--user", "0", container]
+        with cleanup_after(lambda: self.run(root_exec + ["rm", "-f", remote])):
+            self.run(self.docker + ["cp", str(apk), f"{container}:{remote}"])
+            # Docker copies files as root. Ensure the non-root ADB user can read the APK.
+            self.run(root_exec + ["chmod", "644", remote])
+            self.adb("install", "-r", remote, timeout=300, container=container)
+
+    def capture_ui(self, output):
+        container = self.container()
+        remote = f"/data/local/tmp/codex-window-{uuid.uuid4().hex}.xml"
+        remove = shlex.join(("rm", "-f", remote))
+        with cleanup_after(lambda: self.adb("shell", remove, container=container)):
+            # uiautomator can report an error on stderr with a zero exit status.
+            dump = shlex.join(("uiautomator", "dump", remote)) + " 2>&1"
+            status = self.adb("shell", dump, capture=True, container=container)
+            for line in status.decode(errors="replace").splitlines():
+                if line.lstrip().startswith("ERROR:"):
+                    raise RunnerError(f"UI hierarchy dump failed: {line.strip()}")
+            data = self.adb("exec-out", "cat", remote, capture=True, container=container)
+            try:
+                hierarchy = ElementTree.fromstring(data)
+                if hierarchy.tag != "hierarchy":
+                    raise ValueError(f"Unexpected UI hierarchy root: {hierarchy.tag!r}")
+            except (ElementTree.ParseError, LookupError, ValueError) as exc:
+                raise RunnerError("Emulator did not return a valid UI hierarchy XML document.") from exc
+        self.save(output, data)
 
     def execute(self, args):
         command = args.command
@@ -96,19 +147,7 @@ class Runner:
         elif command == "boot-log":
             self.run(self.compose + ["logs", "--no-color", "--tail", "200", "emulator"])
         elif command == "install":
-            apk = Path(args.apk).resolve()
-            if not apk.is_file() or apk.suffix.lower() != ".apk":
-                raise RunnerError(f"Expected an existing APK file: {apk}")
-            container = self.container()
-            remote = f"/tmp/{uuid.uuid4().hex}.apk"
-            self.run(self.docker + ["cp", str(apk), f"{container}:{remote}"])
-            try:
-                # docker cp creates root-owned files; allow the non-root ADB user
-                # to read uploads even when the local APK has restrictive modes.
-                self.run(self.docker + ["exec", "--user", "0", container, "chmod", "644", remote])
-                self.adb("install", "-r", remote, timeout=300)
-            finally:
-                self.run(self.docker + ["exec", "--user", "0", container, "rm", "-f", remote])
+            self.install(args.apk)
         elif command == "launch":
             if args.activity:
                 self.shell("am", "start", "-W", "-n", args.activity)
@@ -125,9 +164,7 @@ class Runner:
                 raise RunnerError("Emulator did not return a PNG screenshot.")
             self.save(args.output, data)
         elif command == "ui":
-            self.shell("uiautomator", "dump", "/data/local/tmp/codex-window.xml", capture=True)
-            data = self.adb("exec-out", "cat", "/data/local/tmp/codex-window.xml", capture=True)
-            self.save(args.output, data)
+            self.capture_ui(args.output)
         elif command == "logs":
             self.save(args.output, self.adb("logcat", "-d", "-v", "threadtime", capture=True))
         elif command == "tap":
