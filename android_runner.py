@@ -18,22 +18,49 @@ ROOT = Path(__file__).resolve().parent
 SERIAL = "emulator-5554"
 ANDROID_API = 36
 UI_DUMP_NULL_ROOT = "ERROR: null root node returned by UiTestAutomationBridge."
+UI_DUMP_NOT_IDLE = "ERROR: could not get idle state."
+TRANSIENT_UI_ERRORS = {UI_DUMP_NULL_ROOT, UI_DUMP_NOT_IDLE}
+UI_SELECTORS = ("resource-id", "text", "content-desc")
+UI_FLAGS = ("clickable", "long-clickable", "checkable", "focusable", "scrollable")
 
 
 class RunnerError(Exception):
-    pass
+    def __init__(self, message, *, code="COMMAND_FAILED"):
+        super().__init__(message)
+        self.code = code
 
 
 class UiDumpError(RunnerError):
     def __init__(self, errors):
-        self.errors = errors
-        super().__init__(f"UI hierarchy dump failed: {errors[0]}")
+        self.transient = len(errors) == 1 and errors[0] in TRANSIENT_UI_ERRORS
+        code = "UI_NOT_READY" if self.transient else "UI_DUMP_FAILED"
+        advice = ("Wait for the screen to settle, then run inspect again." if self.transient
+                  else "Check status and capture a screenshot for diagnosis.")
+        super().__init__(f"UI hierarchy dump failed: {errors[0]} {advice}", code=code)
+
+
+def describe_node(node):
+    fields = ("class", "package", *UI_SELECTORS, "bounds")
+    attributes = [f"{key}={node.get(key)!r}" for key in fields if node.get(key)]
+    attributes.extend(flag for flag in UI_FLAGS if node.get(flag) == "true")
+    if node.get("enabled") == "false":
+        attributes.append("disabled")
+    return " ".join(attributes)
+
+
+def tap_center(node):
+    bounds = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
+    if bounds:
+        left, top, right, bottom = map(int, bounds.groups())
+        if 0 <= left < right and 0 <= top < bottom:
+            return (left + right) // 2, (top + bottom) // 2
 
 
 def ui_start_time_remaining(deadline):
     remaining = deadline - monotonic()
     if remaining <= 0:
-        raise RunnerError("Timed out waiting for the Android UI to become ready. Use status or boot-log to diagnose.")
+        raise RunnerError("Timed out waiting for the Android UI to become ready. Use status or boot-log to diagnose.",
+                          code="UI_START_TIMEOUT")
     return remaining
 
 
@@ -68,9 +95,11 @@ class Runner:
         try:
             result = subprocess.run(argv, stdin=stdin, capture_output=capture, timeout=timeout, env=env, check=False)
         except FileNotFoundError as exc:
-            raise RunnerError(f"Executable not found: {argv[0]}. Install Docker CLI with Compose v2.") from exc
+            raise RunnerError(f"Executable not found: {argv[0]}. Install Docker CLI with Compose v2.",
+                              code="DOCKER_NOT_FOUND") from exc
         except subprocess.TimeoutExpired as exc:
-            raise RunnerError(f"Command timed out after {timeout}s: {shlex.join(argv)}") from exc
+            raise RunnerError(f"Command timed out after {timeout}s: {shlex.join(argv)}",
+                              code="COMMAND_TIMEOUT") from exc
         if result.returncode:
             detail = result.stderr.decode(errors="replace").strip() if capture else "See command output above."
             raise RunnerError(f"Command failed ({result.returncode}): {shlex.join(argv)}\n{detail}")
@@ -82,7 +111,8 @@ class Runner:
         if len(ids) > 1:
             raise RunnerError("Expected one emulator per session.")
         if not ids and required:
-            raise RunnerError(f"Session {self.session!r} does not exist. Run start first.")
+            raise RunnerError(f"Session {self.session!r} does not exist. Check --context or run start.",
+                              code="SESSION_NOT_FOUND")
         return ids[0] if ids else None
 
     def adb(self, *args, capture=False, timeout=120, container=None):
@@ -91,16 +121,27 @@ class Runner:
         return self.run(self.docker + ["exec", container, "adb", "-s", SERIAL, *args],
                         capture=capture, timeout=timeout)
 
-    def shell(self, *args, capture=False, timeout=120):
+    def shell(self, *args, capture=False, timeout=120, container=None):
         # adb shell joins its arguments into remote shell text. Quote each token
         # for Android's shell, independently of the local OS.
-        return self.adb("shell", shlex.join(args), capture=capture, timeout=timeout)
+        return self.adb("shell", shlex.join(args), capture=capture, timeout=timeout, container=container)
+
+    def artifact_path(self, name):
+        path = Path(name)
+        return Path("artifacts", self.session, f"{path.stem}-{uuid.uuid4().hex}{path.suffix}")
 
     def save(self, path, data):
         output = Path(path).resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(data)
         print(output)
+
+    def read_screenshot(self, *, container=None):
+        data = self.adb("exec-out", "screencap", "-p", capture=True, container=container)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RunnerError("Emulator did not return a PNG screenshot. Check status and retry screenshot.",
+                              code="SCREENSHOT_INVALID")
+        return data
 
     def install(self, path):
         apk = Path(path).resolve()
@@ -124,7 +165,8 @@ class Runner:
                               "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
                               package, capture=True).decode().strip().splitlines()
         if not resolved or "/" not in resolved[-1]:
-            raise RunnerError(f"No launcher activity found for {package}; pass --activity package/activity.")
+            raise RunnerError(f"No launcher activity found for {package}; pass --activity package/activity.",
+                              code="LAUNCHER_NOT_FOUND")
         self.shell("am", "start", "-W", "-n", resolved[-1])
 
     def read_ui_dump(self, container, *, deadline=None):
@@ -150,7 +192,9 @@ class Runner:
                 if hierarchy.tag != "hierarchy":
                     raise ValueError(f"Unexpected UI hierarchy root: {hierarchy.tag!r}")
             except (ElementTree.ParseError, LookupError, ValueError) as exc:
-                raise RunnerError("Emulator did not return a valid UI hierarchy XML document.") from exc
+                raise RunnerError("Emulator did not return a valid UI hierarchy XML document. "
+                                  "Check status and capture a screenshot for diagnosis.",
+                                  code="UI_XML_INVALID") from exc
         return data
 
     def wait_for_ui(self, deadline):
@@ -161,23 +205,64 @@ class Runner:
                 self.read_ui_dump(container, deadline=deadline)
                 return
             except UiDumpError as exc:
-                if exc.errors not in ([UI_DUMP_NULL_ROOT], ["ERROR: could not get idle state."]):
+                if not exc.transient:
                     raise
                 sleep(min(3, ui_start_time_remaining(deadline)))
 
-    def capture_ui(self, output):
-        container = self.container()
+    def capture_ui(self, container):
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
-                data = self.read_ui_dump(container)
+                return self.read_ui_dump(container)
             except UiDumpError as exc:
-                if exc.errors != [UI_DUMP_NULL_ROOT] or attempt == max_attempts:
+                if not exc.transient or attempt == max_attempts:
                     raise
                 sleep(3)
-            else:
-                self.save(output, data)
-                return
+
+    def inspect(self, container, output=None):
+        directory = Path(output) if output else self.artifact_path("inspect")
+        data = self.capture_ui(container)
+        screenshot = self.read_screenshot(container=container)
+        self.save(directory / "ui.xml", data)
+        self.save(directory / "screen.png", screenshot)
+        print("UI targets:")
+        for node in ElementTree.fromstring(data).iter("node"):
+            if node.get("text") or node.get("content-desc") or any(node.get(flag) == "true" for flag in UI_FLAGS):
+                print(describe_node(node))
+
+    def tap_target(self, selector, value, inspect_after):
+        if not value:
+            raise RunnerError(f"Pass a nonempty value for --{selector}. Run inspect to find selectors.",
+                              code="TARGET_INVALID")
+        container = self.container()
+        hierarchy = ElementTree.fromstring(self.capture_ui(container))
+        matches = [node for node in hierarchy.iter("node") if node.get(selector) == value]
+        if not matches:
+            raise RunnerError(f"No UI node matches {selector}={value!r}. Run inspect and check for a scrollable container.",
+                              code="TARGET_NOT_FOUND")
+        if len(matches) > 1:
+            candidates = "\n".join(f"  {describe_node(node)}" for node in matches)
+            raise RunnerError(f"{len(matches)} UI nodes match {selector}={value!r}. "
+                              f"Choose a unique selector or use current bounds.\n{candidates}",
+                              code="TARGET_AMBIGUOUS")
+
+        node = matches[0]
+        center = tap_center(node)
+        if center is None or node.get("enabled") == "false":
+            raise RunnerError(f"Matched node is disabled or has unusable bounds. Run inspect.\n  {describe_node(node)}",
+                              code="TARGET_UNAVAILABLE")
+        try:
+            self.shell("input", "tap", *map(str, center), container=container)
+        except (OSError, RunnerError) as exc:
+            raise RunnerError(f"Tap delivery could not be confirmed. Run inspect before retrying. {exc}",
+                              code="TAP_UNCONFIRMED") from exc
+        print(f"Tap sent at {center}.")
+        if inspect_after:
+            try:
+                self.inspect(container)
+            except (OSError, RunnerError) as exc:
+                raise RunnerError(f"Tap was sent, but evidence capture failed. Run inspect without repeating the tap. {exc}",
+                                  code="POST_TAP_INSPECT_FAILED") from exc
 
     def instrument(self, component, output, timeout):
         result = self.shell("am", "instrument", "-w", "-r", component, capture=True, timeout=timeout)
@@ -185,7 +270,8 @@ class Runner:
         text = result.decode(errors="replace")
         if not re.search(r"(?m)^OK \(\d+ tests?\)", text) or any(marker in text for marker in
                 ["FAILURES!!!", "INSTRUMENTATION_FAILED", "shortMsg=", "Process crashed"]):
-            raise RunnerError("Instrumentation did not report a successful test run; inspect the saved output.")
+            raise RunnerError("Instrumentation did not report a successful test run; inspect the saved output.",
+                              code="INSTRUMENTATION_FAILED")
 
     def execute(self, args):
         command = args.command
@@ -204,10 +290,15 @@ class Runner:
             self.run(self.compose + ["build", "emulator"], timeout=args.timeout, env=env)
         elif command == "start":
             if self.container(required=False):
-                raise RunnerError("Session already exists. Use status, or stop it before creating a fresh session.")
+                raise RunnerError("Session already exists. Use status, or choose a fresh session name.",
+                                  code="SESSION_EXISTS")
             deadline = monotonic() + args.timeout
-            self.run(self.compose + ["up", "--detach", "--no-build", "--wait", "--wait-timeout", str(args.timeout), "emulator"],
-                     timeout=args.timeout + 60)
+            try:
+                self.run(self.compose + ["up", "--detach", "--no-build", "--wait", "--wait-timeout",
+                                         str(args.timeout), "emulator"], timeout=args.timeout + 60)
+            except RunnerError as exc:
+                raise RunnerError(f"Session startup failed. Check status and boot-log before retrying. {exc}",
+                                  code="START_FAILED") from exc
             self.wait_for_ui(deadline)
             print(f"Session {self.session} is ready (API {ANDROID_API}).")
         elif command == "stop":
@@ -221,16 +312,19 @@ class Runner:
         elif command == "launch":
             self.launch(args.package, args.activity)
         elif command == "screenshot":
-            data = self.adb("exec-out", "screencap", "-p", capture=True)
-            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise RunnerError("Emulator did not return a PNG screenshot.")
-            self.save(args.output, data)
+            self.save(args.output or self.artifact_path("screen.png"), self.read_screenshot())
         elif command == "ui":
-            self.capture_ui(args.output)
+            self.save(args.output or self.artifact_path("ui.xml"), self.capture_ui(self.container()))
+        elif command == "inspect":
+            self.inspect(self.container(), args.output)
         elif command == "logs":
-            self.save(args.output, self.adb("logcat", "-d", "-v", "threadtime", capture=True))
+            self.save(args.output or self.artifact_path("logcat.txt"),
+                      self.adb("logcat", "-d", "-v", "threadtime", capture=True))
         elif command == "tap":
             self.shell("input", "tap", str(args.x), str(args.y))
+        elif command == "tap-target":
+            selector = next(key for key in UI_SELECTORS if getattr(args, key) is not None)
+            self.tap_target(selector, getattr(args, selector), args.inspect)
         elif command == "swipe":
             self.shell("input", "swipe", *map(str, [args.x1, args.y1, args.x2, args.y2, args.duration]))
         elif command == "text":
@@ -240,7 +334,7 @@ class Runner:
         elif command == "key":
             self.shell("input", "keyevent", args.code)
         elif command == "instrument":
-            self.instrument(args.component, args.output, args.timeout)
+            self.instrument(args.component, args.output or self.artifact_path("instrumentation.txt"), args.timeout)
         elif command == "adb":
             tail = args.arguments
             if tail[:1] == ["--"]:
@@ -268,8 +362,15 @@ def parser():
     launch = sub.add_parser("launch")
     launch.add_argument("package")
     launch.add_argument("--activity", help="Explicit package/activity component")
-    for name, default in [("screenshot", "screen.png"), ("ui", "ui.xml"), ("logs", "logcat.txt")]:
-        sub.add_parser(name).add_argument("--output", default=f"artifacts/{default}")
+    for name in ("screenshot", "ui", "logs"):
+        sub.add_parser(name).add_argument("--output", help="File path (default: unique file under artifacts/<session>/)")
+    inspect = sub.add_parser("inspect", help="Print UI targets and save the current hierarchy and screenshot")
+    inspect.add_argument("--output", metavar="DIR", help="Directory for ui.xml and screen.png (default: unique directory)")
+    target = sub.add_parser("tap-target", help="Tap the center of a unique exact match from a fresh UI hierarchy")
+    selectors = target.add_mutually_exclusive_group(required=True)
+    for selector in UI_SELECTORS:
+        selectors.add_argument(f"--{selector}", dest=selector, metavar="VALUE")
+    target.add_argument("--inspect", action="store_true", help="Capture the resulting UI and screenshot after the tap")
     tap = sub.add_parser("tap")
     for coord in ["x", "y"]:
         tap.add_argument(coord, type=int)
@@ -281,7 +382,7 @@ def parser():
     sub.add_parser("key").add_argument("code", help="Android key code, e.g. KEYCODE_BACK")
     instrument = sub.add_parser("instrument")
     instrument.add_argument("component", help="test.package/androidx.test.runner.AndroidJUnitRunner")
-    instrument.add_argument("--output", default="artifacts/instrumentation.txt")
+    instrument.add_argument("--output", help="File path (default: unique file under artifacts/<session>/)")
     instrument.add_argument("--timeout", type=int, default=900)
     adb = sub.add_parser("adb", help="Pass through adb arguments; no local adb installation needed")
     adb.add_argument("--timeout", type=int, default=120)
@@ -296,11 +397,14 @@ def main(argv=None):
         p.error("--session is required for this command")
     try:
         Runner(args.session, args.context, args.env_file).execute(args)
-    except (RunnerError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except RunnerError as exc:
+        print(f"Error [{exc.code}]: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Error [FILE_IO]: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("Interrupted. The session may still be running; use status or stop.", file=sys.stderr)
+        print("Interrupted. The session may still be running. Use status and inspect before retrying.", file=sys.stderr)
         return 130
     return 0
 

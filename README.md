@@ -112,24 +112,38 @@ Google marks `sdkmanager` deprecated in favor of Android CLI.
 
 ## Test an app
 
+For agent workflows, see the [Docker emulator skill](skills/android-emulator-docker/SKILL.md).
 Use a unique session name per chat. Commands below assume a local/default Docker
 context; add the remote context option when needed.
 
 ```sh
 python3 android_runner.py --session chat-one install /path/to/app-debug.apk
 python3 android_runner.py --session chat-one launch com.example.app
-python3 android_runner.py --session chat-one ui --output artifacts/chat-one/ui.xml
-python3 android_runner.py --session chat-one screenshot --output artifacts/chat-one/screen.png
+python3 android_runner.py --session chat-one inspect
+python3 android_runner.py --session chat-one tap-target --resource-id com.example.app:id/continue --inspect
+python3 android_runner.py --session chat-one logs
 ```
 
-Inspect the UI XML and compute the center of a target's bounds, then interact:
+`inspect` prints labeled and interactive nodes and saves the full XML and PNG in
+the same capture directory. Open the PNG to verify what the emulator displayed.
+Use a selector from the actual UI. `tap-target` accepts one exact `--resource-id`,
+`--text`, or `--content-desc` and taps the center of its bounds in a fresh dump.
+An ambiguous selector returns the candidates without sending input. If a tap
+succeeds and `--inspect` fails, the runner reports `POST_TAP_INSPECT_FAILED`.
+Run `inspect` separately to recover evidence.
+
+The runner prints absolute paths for saved artifacts. Default paths are unique
+under `artifacts/<session>/` in the current working directory. Use `--output FILE`
+with `ui`, `screenshot`, `logs`, and `instrument` for a specific filename, or
+`inspect --output DIR` for `ui.xml` and `screen.png` in a specified directory.
+
+For coordinate input, take the coordinates from the latest hierarchy:
 
 ```sh
 python3 android_runner.py --session chat-one tap 540 960
 python3 android_runner.py --session chat-one text "hello world"
 python3 android_runner.py --session chat-one swipe 540 1500 540 500 --duration 300
 python3 android_runner.py --session chat-one key KEYCODE_BACK
-python3 android_runner.py --session chat-one logs --output artifacts/chat-one/logcat.txt
 ```
 
 The coordinates above are examples; derive actual coordinates from the current

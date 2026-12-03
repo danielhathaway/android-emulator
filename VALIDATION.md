@@ -1,5 +1,22 @@
 # Android emulator runner verification
 
+## Live CLI smoke test on December 3, 2026
+
+Ran two fresh sessions in sequence on the same Linux x86_64 Docker host using
+the existing `codex-android-emulator:api36` image. Both boot logs reported
+usable KVM, and ADB reported SDK 36 in both sessions.
+
+| Check | Observed result |
+| --- | --- |
+| `inspect` | With Android Settings open, printed the target summary and saved the full UI hierarchy and screenshot in one capture directory. The screenshot showed the Settings home screen. |
+| `tap-target --text 'Network & internet' --inspect` | Resolved the row from a fresh hierarchy, tapped it, and saved a second capture. The XML and screenshot both showed the Network & internet page. |
+| Default artifact paths | The second session saved its launcher capture and logcat under its own session directory. All four XML and PNG files from the first session retained their SHA-256 checksums. |
+
+Collected boot logs and logcat before stopping each session. Verified Docker
+removed both test containers and networks. Local evidence is in the git-ignored
+`artifacts/live-cli-a-01a23cf8-f82a/` and
+`artifacts/live-cli-b-01a23cf8-f82a/` directories.
+
 ## Post-merge UI readiness on `main` on December 2, 2026
 
 Verified `main` at `aff210d` after merging the UI readiness fix. All 18 unit
