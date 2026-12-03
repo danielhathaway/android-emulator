@@ -1,5 +1,28 @@
 # Android emulator runner verification
 
+## Post-merge UI readiness on `main` on December 2, 2026
+
+Verified `main` at `aff210d` after merging the UI readiness fix. All 18 unit
+tests passed with `python3 -B -m unittest discover -s tests -v`, including the
+regression tests for delayed UI readiness and startup timeout exhaustion.
+Python compilation, shell syntax, Docker Compose configuration, and
+`git diff --check` also passed.
+
+Ran two fresh API 36 emulator sessions. In both runs, `ui` was the very next
+command after `start` returned. ADB reported SDK 36, and `ui` exited with
+status 0 and saved valid launcher XML. The screenshots confirmed the Android
+launcher was visible in both sessions.
+
+| Run | `start` elapsed | `ui` elapsed | Result |
+| --- | ---: | ---: | --- |
+| First fresh session | 86 s | 5 s | Passed |
+| Second fresh session | 86 s | 4 s | Passed |
+
+Both sessions were stopped after evidence collection. No temporary UI dumps
+remained, and Docker removed both containers and networks. Each session's
+git-ignored `artifacts/` subdirectory contains `start.log`, `timing.txt`,
+`ui.xml`, `screen.png`, and the cleanup logs.
+
 ## API 36 cold boot on November 30, 2026
 
 - Built `codex-android-emulator:api36` on Linux x86_64 with KVM. The image used
