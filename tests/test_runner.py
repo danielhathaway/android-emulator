@@ -322,10 +322,9 @@ class RunnerTests(unittest.TestCase):
         stdout = StringIO()
         replies = [b"", before, b"", b"", b"", after, b"", png]
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(service, "artifact_path", return_value=Path(directory)), \
                 patch.object(service, "container", return_value="selected") as lookup, \
                 patch.object(service, "adb", side_effect=replies) as adb, redirect_stdout(stdout):
-            service.execute(self.parse("tap-target", "--resource-id", "app:id/open", "--inspect"))
+            service.execute(self.parse("tap-target", "--resource-id", "app:id/open", "--inspect", "--output", directory))
             self.assertEqual((Path(directory) / "ui.xml").read_bytes(), after)
             self.assertEqual((Path(directory) / "screen.png").read_bytes(), png)
         lookup.assert_called_once()

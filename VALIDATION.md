@@ -1,5 +1,25 @@
 # Android emulator runner verification
 
+## Live MCP smoke test on December 3, 2026
+
+Connected two MCP SDK clients over stdio to separate wrapper processes using
+the same Docker context. Each connection reported a distinct emulator session.
+Started the first session with the API 36 image on the Linux x86_64 Docker
+host. The emulator boot log reported usable KVM.
+
+| Check | Observed result |
+| --- | --- |
+| `inspect` | Returned the Android Settings target summary and an inline PNG. The inline image matched the saved PNG byte for byte, and the full UI hierarchy was saved alongside it. |
+| `tap_target` with the exact text `Network & internet` | Opened the expected page and returned a new capture. Visual inspection and the saved hierarchy confirmed the navigation. |
+| Connection isolation | The second connection returned `SESSION_NOT_FOUND` from `inspect` while the first emulator was running. Its assigned session had not been started. |
+
+Collected logcat and stopped the running emulator through MCP. The captures
+and logcat are in the git-ignored
+`artifacts/mcp-1a89c23e4704400eb5dea6ba384a6062/` directory.
+
+All 25 tests passed with the MCP dependencies installed, including three
+stdio integration tests for session binding, image delivery, and CLI errors.
+
 ## Live CLI smoke test on December 3, 2026
 
 Ran two fresh sessions in sequence on the same Linux x86_64 Docker host using

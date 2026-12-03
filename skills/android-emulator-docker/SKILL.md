@@ -5,6 +5,14 @@ description: Use this repository's Android emulator runner for Docker-backed app
 
 # Android emulator in Docker
 
+If an Android Emulator MCP connection is available for this chat, use its
+`start`, `inspect`, and `tap_target` tools. The server assigns the session name,
+fixes the Docker context, and returns screenshots directly. Collect `logs` and
+call `stop` before disconnecting. Use the CLI for host setup, image builds, and
+raw ADB. The repo README documents MCP configuration.
+
+## CLI setup
+
 Run commands from the emulator repo. In the examples, use `py -3` in place of
 `python3` on Windows and substitute the app details and a unique chat-owned
 session name for `qa-chat-id`. For a remote runner, pass `--context CONTEXT`

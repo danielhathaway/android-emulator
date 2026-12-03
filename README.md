@@ -3,7 +3,8 @@
 An **Android 16 / API 36**, Google APIs, x86_64 emulator in Docker. A Python CLI
 lets a Codex chat install APKs, inspect and operate the UI, run instrumentation
 tests, and download screenshots and logs. No local Android SDK, Python packages,
-network API server, or MCP server is required by the client.
+or network API server is required to use the CLI. An optional MCP wrapper exposes
+the same workflow to MCP clients over stdio.
 
 ## Requirements and platform support
 
@@ -180,8 +181,47 @@ The first command should return `36` for the Android 16 emulator.
 Do not use raw `adb` output redirection for screenshots on Windows; use the
 `screenshot` command to preserve bytes. This version deliberately publishes no
 ADB ports, so host Gradle `connectedDebugAndroidTest` cannot discover it. Install
-the two APKs and use `instrument` as above. An MCP wrapper can call this CLI later
-if chats need tool-based access without shell access.
+the two APKs and use `instrument` as above.
+
+## Use an MCP client
+
+Complete the Docker host setup and build the image on the selected context with
+the CLI. Install the wrapper dependencies in a Python virtual environment.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-mcp.txt
+```
+
+On Windows, use `py -3 -m venv .venv` and `.venv\Scripts\python.exe`.
+Configure your MCP client to launch a local stdio server. Use absolute paths
+for the interpreter and script, and pass the Docker context you set up.
+
+```json
+{
+  "command": "/absolute/path/to/android-emulator/.venv/bin/python",
+  "args": ["/absolute/path/to/android-emulator/mcp_runner.py", "--context", "android-linux"]
+}
+```
+
+The wrapper defaults to the Docker context named `default` and accepts an
+optional `--env-file` at launch. Each stdio server process has a fresh emulator
+session name and a fixed context. Start a separate server process for each chat
+that needs its own device. Tool calls are serialized within a process. Results
+include the context, session name, CLI errors, and saved artifact paths.
+
+Call `start`, optionally `install` and `launch`, then `inspect`. For example,
+call `tap_target` with `selector` set to `text` and `value` set to the exact label.
+It returns the next screen by default. Screenshots are returned as MCP images,
+and the full XML, PNGs, and logs are saved under `artifacts/<session>/` in the
+emulator repo. APK paths refer to the machine running the MCP server process.
+Allow several minutes for `start` and longer for `instrument` in your client's
+tool timeout settings.
+
+Collect evidence and call `stop` before disconnecting. If the client disconnects
+first, use the CLI with the reported context and session name to recover logs
+and stop that device. This local server is intended for trusted clients with
+access to the Docker host and APK files.
 
 ## Isolation and cleanup
 
@@ -219,6 +259,8 @@ docker compose --env-file .env config --quiet
 
 Unit tests use mocked Docker calls and temporary files. Actual image builds,
 KVM startup, and APK testing need the Linux host described above.
+With `requirements-mcp.txt` installed, the same test command also exercises the
+MCP wrapper over stdio.
 
 References: [Android emulator acceleration](https://developer.android.com/studio/run/emulator-acceleration),
 [emulator command line](https://developer.android.com/studio/run/emulator-commandline),

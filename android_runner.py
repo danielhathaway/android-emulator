@@ -230,7 +230,7 @@ class Runner:
             if node.get("text") or node.get("content-desc") or any(node.get(flag) == "true" for flag in UI_FLAGS):
                 print(describe_node(node))
 
-    def tap_target(self, selector, value, inspect_after):
+    def tap_target(self, selector, value, inspect_after, output=None):
         if not value:
             raise RunnerError(f"Pass a nonempty value for --{selector}. Run inspect to find selectors.",
                               code="TARGET_INVALID")
@@ -259,7 +259,7 @@ class Runner:
         print(f"Tap sent at {center}.")
         if inspect_after:
             try:
-                self.inspect(container)
+                self.inspect(container, output)
             except (OSError, RunnerError) as exc:
                 raise RunnerError(f"Tap was sent, but evidence capture failed. Run inspect without repeating the tap. {exc}",
                                   code="POST_TAP_INSPECT_FAILED") from exc
@@ -324,7 +324,7 @@ class Runner:
             self.shell("input", "tap", str(args.x), str(args.y))
         elif command == "tap-target":
             selector = next(key for key in UI_SELECTORS if getattr(args, key) is not None)
-            self.tap_target(selector, getattr(args, selector), args.inspect)
+            self.tap_target(selector, getattr(args, selector), args.inspect, args.output)
         elif command == "swipe":
             self.shell("input", "swipe", *map(str, [args.x1, args.y1, args.x2, args.y2, args.duration]))
         elif command == "text":
@@ -371,6 +371,7 @@ def parser():
     for selector in UI_SELECTORS:
         selectors.add_argument(f"--{selector}", dest=selector, metavar="VALUE")
     target.add_argument("--inspect", action="store_true", help="Capture the resulting UI and screenshot after the tap")
+    target.add_argument("--output", metavar="DIR", help="Directory for the post-tap capture (requires --inspect)")
     tap = sub.add_parser("tap")
     for coord in ["x", "y"]:
         tap.add_argument(coord, type=int)
@@ -395,6 +396,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.command not in {"build", "doctor"} and not args.session:
         p.error("--session is required for this command")
+    if args.command == "tap-target" and args.output is not None and not args.inspect:
+        p.error("tap-target --output requires --inspect")
     try:
         Runner(args.session, args.context, args.env_file).execute(args)
     except RunnerError as exc:
